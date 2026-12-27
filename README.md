@@ -26,6 +26,26 @@ pip install inventree[system-certs]
 
 This allows pip and Python applications to verify TLS/SSL connections to servers whose certificates are trusted by your system, and can be helpful if you're using a custom certificate authority (CA) for your InvenTree instance's cert.
 
+## Authentication
+
+Connect using an API token:
+
+```python
+from inventree.api import InvenTreeAPI
+
+api = InvenTreeAPI("https://inventree.example.com", token="my-token")
+```
+
+Or with a username and password, which are used to log in and request a token:
+
+```python
+api = InvenTreeAPI("https://inventree.example.com", username="user", password="password")
+```
+
+If your account uses multi-factor authentication, you must provide a token.
+
+To keep credentials out of your code, set the `INVENTREE_API_HOST` and `INVENTREE_API_TOKEN` (or `INVENTREE_API_USERNAME` and `INVENTREE_API_PASSWORD`) environment variables instead, and call `InvenTreeAPI()` without arguments.
+
 ## Documentation
 
 Refer to the [InvenTree documentation](https://docs.inventree.org/en/latest/api/python/python/)
