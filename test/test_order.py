@@ -740,6 +740,8 @@ class SOTest(InvenTreeTestCase):
                 shp.delete()
                 continue
 
+            self.assertEqual(allocations[0].getShipment().pk, shp.pk)
+
             # If the shipment has no date, try to mark it shipped
             if shp.shipment_date is None:
                 shp.ship()
