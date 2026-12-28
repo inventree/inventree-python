@@ -24,6 +24,9 @@ class InvenTreeAPI(object):
 
     MIN_SUPPORTED_API_VERSION = 206
 
+    # Servers older than this do not provide the 'auth/v1/' login endpoints
+    MIN_SESSION_LOGIN_API_VERSION = 314
+
     @staticmethod
     def getMinApiVersion():
         """
@@ -45,10 +48,15 @@ class InvenTreeAPI(object):
             token - Authentication token (if provided, username/password are ignored)
             token-name - Name of the token to use (default = 'inventree-python-client')
             use_token_auth - Use token authentication? (default = True)
+                             If False, requests are authenticated with a login session instead
             verbose - Print extra debug messages (default = False)
             strict - Enforce strict HTTPS certificate checking (default = True)
             timeout - Set timeout to use (in seconds). Default: 10
             proxies - Definition of proxies as a dict (defaults to an empty dict)
+
+        If a token is not provided, the username and password are used to log in to the server,
+        and (unless use_token_auth is False) to request a token for subsequent requests.
+        Accounts which require multi-factor authentication must provide a token.
 
         Login details can be specified using environment variables, rather than being provided as arguments:
             INVENTREE_API_HOST - Host address e.g. "http://inventree.server.com:8000"
@@ -72,7 +80,12 @@ class InvenTreeAPI(object):
         self.use_token_auth = kwargs.get('use_token_auth', True)
         self.verbose = kwargs.get('verbose', False)
 
+        # Basic authentication details (only used for legacy servers)
         self.auth = None
+
+        # Session cookies, provided by the server after a successful login
+        self.cookies = None
+
         self.connected = False
 
         if kwargs.get('connect', True):
@@ -126,15 +139,172 @@ class InvenTreeAPI(object):
         except Exception:
             raise ConnectionRefusedError("Could not connect to InvenTree server")
 
-        # Basic authentication
-        self.auth = HTTPBasicAuth(self.username, self.password)
+        # If a token is available, there is no need to log in
+        has_token = bool(self.use_token_auth and self.token)
+
+        if not has_token:
+            self.login()
 
         if not self.testAuth():
             raise ConnectionError("Authentication at InvenTree server failed")
 
-        if self.use_token_auth:
-            if not self.token:
-                self.requestToken()
+        if self.use_token_auth and not has_token:
+            # The login session is not required once a token has been issued
+            if self.requestToken():
+                self.logout()
+
+    def login(self):
+        """Log in to the server, using the provided username and password.
+
+        On success, the session cookies are stored and used to authenticate subsequent requests.
+
+        Raises:
+            ConnectionError: If the login attempt was not successful
+        """
+
+        self.auth = None
+        self.cookies = None
+
+        if not self.username or not self.password:
+            raise ConnectionError("Authentication at InvenTree server failed: supply either a token, or a username and password")
+
+        if self.api_version < self.MIN_SESSION_LOGIN_API_VERSION:
+            # Legacy servers do not provide a login endpoint, but always support basic auth
+            self.auth = HTTPBasicAuth(self.username, self.password)
+            return
+
+        logger.info("Logging in to InvenTree server...")
+
+        options = {
+            'timeout': self.timeout,
+            'proxies': self.proxies,
+            'verify': self.strict,
+        }
+
+        with requests.Session() as session:
+            # Requesting the session status causes the server to issue a CSRF cookie
+            # Note: The server returns a 401 status here, as we are not logged in yet
+            response = session.get(self.constructApiUrl('auth/v1/auth/session'), **options)
+
+            # The server may have redirected us (e.g. from http to https).
+            # Follow this for the login request, but never send the password to a different host,
+            # or downgrade to an insecure connection
+            origin = urlparse(self.base_url)
+            target = urlparse(response.url)
+
+            if target.hostname != origin.hostname or (origin.scheme == 'https' and target.scheme != 'https'):
+                raise ConnectionError(f"Authentication at InvenTree server failed: unexpected redirect to '{target.scheme}://{target.netloc}'")
+
+            response = session.post(
+                urljoin(response.url, 'login'),
+                json={
+                    'username': self.username,
+                    'password': self.password,
+                },
+                headers=self._csrfHeaders(session.cookies, response.url),
+                allow_redirects=False,
+                **options
+            )
+
+            error = self._getLoginError(response)
+
+            if error:
+                logger.error(f"Login failed: {error}")
+                raise ConnectionError(f"Authentication at InvenTree server failed: {error}")
+
+            self.cookies = session.cookies
+
+    def logout(self):
+        """End the current login session (if there is one).
+
+        Any token which has been issued by the server remains valid.
+        """
+
+        cookies = self.cookies
+
+        self.auth = None
+        self.cookies = None
+
+        if not cookies:
+            return
+
+        url = self.constructApiUrl('auth/v1/auth/session')
+
+        try:
+            # Note: The server returns a 401 status if the logout was successful
+            response = requests.delete(
+                url,
+                cookies=cookies,
+                headers=self._csrfHeaders(cookies, url),
+                timeout=self.timeout,
+                proxies=self.proxies,
+                verify=self.strict,
+            )
+        except requests.exceptions.RequestException as e:
+            logger.warning(f"Error logging out: {str(type(e))}")
+            return
+
+        if response.status_code not in [200, 401]:
+            logger.warning(f"Unexpected response when logging out: {response.status_code}")
+
+    @staticmethod
+    def _csrfHeaders(cookies, referer: str) -> dict:
+        """Return the headers required to make an 'unsafe' request with a login session."""
+
+        return {
+            'X-CSRFToken': cookies.get('csrftoken', default=''),
+            # Required by the server for https connections
+            'Referer': referer,
+        }
+
+    @staticmethod
+    def _getLoginError(response):
+        """Return a description of why a login attempt failed, or None if it was successful."""
+
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+
+        if not isinstance(body, dict):
+            body = {}
+
+        data = body.get('data') or {}
+        meta = body.get('meta') or {}
+
+        if response.status_code == 200 and meta.get('is_authenticated'):
+            return None
+
+        if response.status_code == 429:
+            return "too many login attempts - try again later, or use a token"
+
+        # Further steps may be required to complete the login
+        for flow in data.get('flows') or []:
+            if flow.get('is_pending'):
+                if str(flow.get('id')).startswith('mfa_'):
+                    return "multi-factor authentication is required for this account - use a token instead"
+
+                return f"additional login step required ('{flow.get('id')}')"
+
+        messages = [str(e['message']) for e in body.get('errors') or [] if e.get('message')]
+
+        return ' '.join(messages) or f"server returned status code {response.status_code}"
+
+    def _getAuthOptions(self) -> dict:
+        """Return the 'requests' options which authenticate a request to the server."""
+
+        if self.use_token_auth and self.token:
+            return {
+                'headers': {'AUTHORIZATION': f'Token {self.token}'},
+                'auth': None,
+                'cookies': None,
+            }
+
+        return {
+            'headers': self._csrfHeaders(self.cookies, self.base_url) if self.cookies else {},
+            'auth': self.auth,
+            'cookies': self.cookies,
+        }
 
     def constructApiUrl(self, endpoint_url: str) -> str:
         """Construct an API endpoint URL based on the provided API URL.
@@ -263,7 +433,7 @@ class InvenTreeAPI(object):
 
         self.token = response['token']
 
-        logger.info(f"Authentication token: {self.token}")
+        logger.info("Received authentication token from server")
 
         return self.token
 
@@ -310,14 +480,12 @@ class InvenTreeAPI(object):
             'timeout': kwargs.get('timeout', self.timeout),
         }
 
-        if self.use_token_auth and self.token:
-            headers['AUTHORIZATION'] = f'Token {self.token}'
-            auth = None
-        else:
-            auth = self.auth
+        auth_options = self._getAuthOptions()
+
+        headers.update(auth_options['headers'])
 
         payload['headers'] = headers
-        payload['auth'] = auth
+        payload['auth'] = auth_options['auth']
         payload['proxies'] = proxies
 
         # If we are providing files, we cannot upload as a 'json' request
@@ -336,6 +504,9 @@ class InvenTreeAPI(object):
 
         for item, value in payload.items():
             logger.debug(f" - {item}: {value}")
+
+        # Session cookies are added here so that they are not written to the log
+        payload['cookies'] = auth_options['cookies']
 
         # Send request to server!
         try:
@@ -572,19 +743,14 @@ class InvenTreeAPI(object):
         if os.path.exists(destination) and not overwrite:
             raise FileExistsError(f"Destination file '{destination}' already exists")
 
-        if self.token:
-            headers = {
-                'AUTHORIZATION': f"Token {self.token}"
-            }
-            auth = None
-        else:
-            headers = {}
-            auth = self.auth
+        auth_options = self._getAuthOptions()
+        headers = auth_options['headers']
 
         with requests.get(
             fullurl,
             stream=True,
-            auth=auth,
+            auth=auth_options['auth'],
+            cookies=auth_options['cookies'],
             headers=headers,
             params=params,
             timeout=self.timeout,

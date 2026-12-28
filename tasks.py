@@ -10,7 +10,8 @@ import sys
 import time
 
 import requests
-from requests.auth import HTTPBasicAuth
+
+from inventree.api import InvenTreeAPI
 
 
 @task
@@ -63,51 +64,39 @@ def check_server(c, host="http://localhost:12345", username="testuser", password
     A generous timeout is applied here, to give the server time to activate
     """
 
-    auth = HTTPBasicAuth(username=username, password=password)
-
-    token_url = f"{host}/api/user/me/token/"
-    token_fallback_checked = False
-
-    response = None
-
-    while response is None:
-
+    # Wait for the server to respond (this endpoint does not require authentication)
+    while True:
         try:
-            response = requests.get(token_url, auth=auth, timeout=0.5)
-        except Exception as e:
-            if debug:
-                print("Error:", str(e))
+            response = requests.get(f"{host}/api/", timeout=0.5)
 
-        if response is None:
+            if response.status_code == 200:
+                break
 
-            if timeout > 0:
-                if debug:
-                    print(f"No response from server. {timeout} seconds remaining")
-                timeout -= 1
-                time.sleep(1)
+            error = f"Status code {response.status_code}"
+        except requests.exceptions.RequestException as e:
+            error = str(e)
 
-            else:
-                return False
+        if timeout <= 0:
+            return False
 
-        # Maybe this is an old implementation? Check for X-InvenTree-API header
-        if response and not token_fallback_checked:
-            token_version = response.headers.get('X-InvenTree-API', None)
-            if token_version and int(token_version) < 490:
-                if debug:
-                    print("No token endpoint, but server is responding - maybe an old implementation?")
-                token_fallback_checked = True
-                token_url = f"{host}/api/user/token/"
-                response = None
-
-    if response.status_code != 200:
         if debug:
-            print(f"Invalid status code: ${response.status_code}")
+            print("Error:", error)
+            print(f"No response from server. {timeout} seconds remaining")
+
+        timeout -= 1
+        time.sleep(1)
+
+    # Check that we can log in, and are issued with a token
+    try:
+        api = InvenTreeAPI(host, username=username, password=password, token='', token_name='check-server')
+    except Exception as e:
+        if debug:
+            print("Error:", str(e))
         return False
 
-    if 'token' not in response.text:
+    if not api.token:
         if debug:
-            print("Token not in returned response:")
-            print(str(response.text))
+            print("Token not returned by server")
         return False
 
     # We have confirmed that the server is available
