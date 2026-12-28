@@ -86,6 +86,51 @@ class LoginTests(unittest.TestCase):
             self.assertIsNone(a.token)
 
 
+    def test_token_login(self):
+        """A token is issued on login, and can then be used without a username or password"""
+
+        a = api.InvenTreeAPI(SERVER, username=USERNAME, password=PASSWORD, token_name='python-test-login')
+
+        self.assertTrue(a.token)
+
+        # The login session is discarded once the token is issued
+        self.assertIsNone(a.cookies)
+
+        b = api.InvenTreeAPI(SERVER, token=a.token)
+        self.assertEqual(b.username, USERNAME)
+        self.assertGreater(part.Part.count(b), 0)
+
+        with self.assertRaises(ConnectionError):
+            api.InvenTreeAPI(SERVER, token='not-a-valid-token')
+
+    def test_session_login(self):
+        """Without token auth, a login session is used for read and write requests"""
+
+        # The first session request made to a brand new server ends all login sessions
+        # (a side effect of the server initializing the LOGIN_ENFORCE_MFA setting).
+        # Trigger this now, so that it does not affect the session under test
+        part.PartCategory.count(api.InvenTreeAPI(SERVER, username=USERNAME, password=PASSWORD, use_token_auth=False))
+
+        a = api.InvenTreeAPI(SERVER, username=USERNAME, password=PASSWORD, use_token_auth=False)
+
+        self.assertIsNone(a.token)
+
+        cat = part.PartCategory.create(a, {
+            'name': f'Session category {part.PartCategory.count(a)}',
+            'description': 'Created with a login session',
+        })
+
+        cat.save({'description': 'Updated'})
+        cat.reload()
+        self.assertEqual(cat.description, 'Updated')
+
+        # No longer authenticated after logging out
+        a.logout()
+
+        with self.assertRaises(requests.exceptions.HTTPError):
+            a.get('user/me/')
+
+
 class Unauthenticated(unittest.TestCase):
     """
     Test that we cannot access the data if we are not authenticated.
@@ -130,7 +175,10 @@ class InvenTreeTestCase(unittest.TestCase):
     Base class for running InvenTree unit tests.
 
     - Creates an authenticated API instance
+    - The token is shared between tests, as the server limits the rate of login attempts
     """
+
+    token = None
 
     def setUp(self):
         """
@@ -139,10 +187,13 @@ class InvenTreeTestCase(unittest.TestCase):
         self.api = api.InvenTreeAPI(
             SERVER,
             username=USERNAME, password=PASSWORD,
+            token=InvenTreeTestCase.token,
             timeout=30,
             token_name='python-test',
             use_token_auth=True
         )
+
+        InvenTreeTestCase.token = self.api.token
 
 
 class InvenTreeAPITest(InvenTreeTestCase):
